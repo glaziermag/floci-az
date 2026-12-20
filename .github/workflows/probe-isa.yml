@@ -1,0 +1,59 @@
+name: probe-isa
+# Fork-only probe for floci-io/floci-az#1036. Runs each amd64 binary inside the
+# image's own ubi9-micro userland under qemu-user, on an x86-64-v2 CPU model
+# (Nehalem) and on qemu's "max" model, twice.
+on:
+  push:
+    branches: [probe-isa]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user >/dev/null
+          qemu-x86_64 --version | head -1
+          curl -fsSL https://raw.githubusercontent.com/glaziermag/floci-az/511ee4c13d3d7a620383d5485e4247050a53c135/.github/ci/check-isa-level.sh -o check-isa-level.sh
+          git hash-object check-isa-level.sh
+      - name: Binaries (published 0.15.0 and 0.20.0, fork release run from 511ee4c)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for t in 0.15.0 0.20.0; do
+            cid=$(docker create --platform linux/amd64 floci/floci-az:$t)
+            mkdir rootfs-$t && docker export "$cid" | tar -x -C rootfs-$t && docker rm "$cid" >/dev/null
+            echo "$t: $(docker image inspect floci/floci-az:$t --format '{{index .RepoDigests 0}}')"
+          done
+          gh run download 50651993212 -R glaziermag/floci-az -n native-amd64 -D fork
+          ls -l fork
+          cp fork/*-runner rootfs-0.20.0/app/application-fork && chmod 755 rootfs-0.20.0/app/application-fork
+          sha256sum rootfs-0.15.0/app/application rootfs-0.20.0/app/application rootfs-0.20.0/app/application-fork
+      - name: ISA property and the check script
+        run: |
+          set +e
+          for b in rootfs-0.15.0/app/application rootfs-0.20.0/app/application rootfs-0.20.0/app/application-fork; do
+            echo "== $b"
+            readelf --notes --wide "$b" | grep 'x86 ISA' || echo "(no x86 ISA property)"
+            bash check-isa-level.sh "$b"; echo "check rc=$?"
+          done
+      - name: Start each binary on emulated CPUs (two attempts)
+        run: |
+          set +e
+          run() { # rootfs binary cpu
+            d=$(mktemp -d); r="$PWD/$1"
+            FLOCI_AZ_STORAGE_PERSISTENT_PATH=$d timeout 120 qemu-x86_64 -cpu "$3" -L "$r" "$r$2" > out.txt 2>&1
+            rc=$?
+            echo "-- $1$2 on -cpu $3: rc=$rc"
+            grep -m2 -E 'CPU ISA|started in|Listening on' out.txt || head -n 5 out.txt
+          }
+          for i in 1 2; do
+            echo "### attempt $i"
+            run rootfs-0.15.0 /app/application Nehalem
+            run rootfs-0.20.0 /app/application Nehalem
+            run rootfs-0.20.0 /app/application max
+            run rootfs-0.20.0 /app/application-fork Nehalem
+          done
